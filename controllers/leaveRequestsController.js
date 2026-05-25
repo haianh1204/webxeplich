@@ -1,0 +1,512 @@
+import pool from '../config/database.js';
+import { LEAVE_REQUEST_STATUS } from '../config/constants.js';
+import { logActivity } from '../utils/activityLogger.js';
+import {
+  ensureNotificationTargetingSchema,
+  createUserNotification,
+  resolveUserIdByOfficerId,
+} from '../utils/notificationTargeting.js';
+
+const toDateOnly = (value) => String(value || '').slice(0, 10);
+const DEPARTMENT_REVIEWER_POSITION_PATTERN = /(Trưởng\s*phòng|Phó\s*trưởng\s*phòng|Trưởng\s*khoa|Phó\s*trưởng\s*khoa|Trưởng\s*đội|Phó\s*đội)/i;
+const ADMIN_DEPARTMENT = 'Phòng hành chính tổng hợp';
+
+const hasOfficersUserIdColumn = async (connection) => {
+  const [rows] = await connection.execute("SHOW COLUMNS FROM officers LIKE 'userId'");
+  return rows.length > 0;
+};
+
+const hasOfficersDepartmentIdColumn = async (connection) => {
+  const [rows] = await connection.execute("SHOW COLUMNS FROM officers LIKE 'departmentId'");
+  return rows.length > 0;
+};
+
+const hasDepartmentsHeadColumn = async (connection) => {
+  const [rows] = await connection.execute("SHOW COLUMNS FROM departments LIKE 'headOfficerId'");
+  return rows.length > 0;
+};
+
+const resolveRequesterOfficer = async (connection, reqUser = {}) => {
+  const hasUserId = await hasOfficersUserIdColumn(connection);
+  const hasDepartmentId = await hasOfficersDepartmentIdColumn(connection);
+  const departmentSelect = hasDepartmentId ? 'departmentId, department,' : 'NULL AS departmentId, department,';
+
+  if (hasUserId) {
+    const [rows] = await connection.execute(
+      `SELECT id, ${departmentSelect} role, position FROM officers WHERE userId = ? LIMIT 1`,
+      [reqUser.id]
+    );
+    if (rows[0]) return rows[0];
+  }
+
+  const [fallbackRows] = await connection.execute(
+    `SELECT id, ${departmentSelect} role, position
+     FROM officers
+     WHERE (email = ? AND ? <> '') OR fullName = ?
+     LIMIT 1`,
+    [reqUser.email || '', reqUser.email || '', reqUser.fullName || '']
+  );
+  return fallbackRows[0] || null;
+};
+
+// Only manager from "Phòng hành chính tổng hợp" can review/approve leave requests
+const canApproveLeaveRequest = (officer) => {
+  if (!officer) return false;
+  if (officer.role !== 'manager') return false;
+  return String(officer.department || '').trim() === ADMIN_DEPARTMENT;
+};
+
+// Other managers can create leave requests (for themselves or subordinates)
+const isDepartmentReviewer = (officer) => {
+  if (!officer) return false;
+  if (officer.role !== 'manager') return false;
+  return DEPARTMENT_REVIEWER_POSITION_PATTERN.test(String(officer.position || ''));
+};
+
+export const getLeaveRequests = async (req, res, next) => {
+  try {
+    const {
+      page = 1,
+      limit = 20,
+      status = '',
+      officerId = '',
+    } = req.query;
+
+    const offset = (parseInt(page, 10) - 1) * parseInt(limit, 10);
+    const connection = await pool.getConnection();
+
+    try {
+      const requesterOfficer = await resolveRequesterOfficer(connection, req.user || {});
+      const hasDepartmentId = await hasOfficersDepartmentIdColumn(connection);
+
+      const whereConditions = [];
+      const params = [];
+      const effectiveRole = req.user?.effectiveRole || req.user?.role;
+      const canActAsManager = effectiveRole === 'manager';
+      const hasManagerDelegation = Boolean(req.user?.isDelegatedManager);
+
+      if (canActAsManager) {
+        const isAdminDeptManager = canApproveLeaveRequest(requesterOfficer) || (hasManagerDelegation && String(requesterOfficer?.department || '').trim() === ADMIN_DEPARTMENT);
+        if (!isAdminDeptManager && requesterOfficer?.id) {
+          // Other managers behave like officers in this tab: they only see their own requests.
+          whereConditions.push('lr.officerId = ?');
+          params.push(requesterOfficer.id);
+        } else if (!isAdminDeptManager) {
+          return res.json({ success: true, data: [], pagination: { total: 0, page: parseInt(page, 10), limit: parseInt(limit, 10), pages: 0 } });
+        }
+      } else {
+        // Any role other than 'manager' can only see their own leave requests
+        if (requesterOfficer?.id) {
+          whereConditions.push('lr.officerId = ?');
+          params.push(requesterOfficer.id);
+        }
+      }
+
+      if (status) {
+        whereConditions.push('lr.status = ?');
+        params.push(status);
+      }
+
+      if (officerId) {
+        whereConditions.push('lr.officerId = ?');
+        params.push(officerId);
+      }
+
+      const whereClause = whereConditions.length ? `WHERE ${whereConditions.join(' AND ')}` : '';
+
+      // FIX: Add JOIN to COUNT query to resolve 'o.departmentId' reference
+      const [countRows] = await connection.execute(
+        `SELECT COUNT(*) as total 
+         FROM leave_requests lr
+         LEFT JOIN officers o ON o.id = lr.officerId
+         ${whereClause}`,
+        params
+      );
+
+      const [rows] = await connection.execute(
+        `SELECT lr.*, o.fullName AS officerName, o.department, o.departmentId
+         FROM leave_requests lr
+         LEFT JOIN officers o ON o.id = lr.officerId
+         ${whereClause}
+         ORDER BY lr.createdAt DESC
+         LIMIT ${parseInt(limit, 10)} OFFSET ${offset}`,
+        params
+      );
+
+      res.json({
+        success: true,
+        data: rows,
+        pagination: {
+          total: countRows[0].total,
+          page: parseInt(page, 10),
+          limit: parseInt(limit, 10),
+          pages: Math.ceil(countRows[0].total / parseInt(limit, 10)),
+        },
+      });
+    } finally {
+      connection.release();
+    }
+  } catch (err) {
+    next(err);
+  }
+};
+
+export const getLeaveRequestById = async (req, res, next) => {
+  try {
+    const { id } = req.params;
+    const connection = await pool.getConnection();
+
+    try {
+      const [rows] = await connection.execute(
+        `SELECT lr.*, o.fullName AS officerName, o.department, o.departmentId
+         FROM leave_requests lr
+         LEFT JOIN officers o ON o.id = lr.officerId
+         WHERE lr.id = ?`,
+        [id]
+      );
+
+      if (!rows.length) {
+        return res.status(404).json({
+          success: false,
+          error: 'Leave request not found',
+          code: 'LEAVE_REQUEST_NOT_FOUND',
+        });
+      }
+
+      res.json({ success: true, data: rows[0] });
+    } finally {
+      connection.release();
+    }
+  } catch (err) {
+    next(err);
+  }
+};
+
+export const createLeaveRequest = async (req, res, next) => {
+  try {
+    const { officerId, leaveDate, reason, dutyScheduleId } = req.body;
+
+    if (!officerId || !leaveDate || !reason || !dutyScheduleId) {
+      return res.status(400).json({
+        success: false,
+        error: 'Missing required fields: officerId, leaveDate, reason, dutyScheduleId',
+        code: 'VALIDATION_ERROR',
+      });
+    }
+
+    const connection = await pool.getConnection();
+
+    try {
+      const [officerRows] = await connection.execute(
+        'SELECT id, role FROM officers WHERE id = ? LIMIT 1',
+        [officerId]
+      );
+
+      if (!officerRows.length) {
+        return res.status(404).json({
+          success: false,
+          error: 'Officer not found',
+          code: 'OFFICER_NOT_FOUND',
+        });
+      }
+
+      const [dutyRows] = await connection.execute(
+        `SELECT id, officerId, dutyType, date, endDate
+         FROM duty_schedules
+         WHERE id = ?
+           AND officerId = ?
+         LIMIT 1`,
+        [dutyScheduleId, officerId]
+      );
+
+      if (!dutyRows.length) {
+        return res.status(400).json({
+          success: false,
+          error: 'Chỉ được xin nghỉ cho lịch trực đã phân công của chính bạn.',
+          code: 'DUTY_NOT_ASSIGNED',
+        });
+      }
+
+      const duty = dutyRows[0];
+      const leaveDateOnly = toDateOnly(leaveDate);
+      const dutyStart = toDateOnly(duty.date);
+      const dutyEnd = toDateOnly(duty.endDate || duty.date);
+      const inDutyRange = leaveDateOnly >= dutyStart && leaveDateOnly <= dutyEnd;
+
+      if (!inDutyRange) {
+        return res.status(400).json({
+          success: false,
+          error: 'Ngày xin nghỉ phải thuộc đúng ngày trực đã chọn.',
+          code: 'LEAVE_DATE_NOT_IN_DUTY',
+        });
+      }
+
+      const [dupeRows] = await connection.execute(
+        `SELECT id FROM leave_requests
+         WHERE officerId = ? AND leaveDate = ? AND status = 'pending'
+         LIMIT 1`,
+        [officerId, leaveDateOnly]
+      );
+
+      if (dupeRows.length) {
+        return res.status(409).json({
+          success: false,
+          error: 'Đã có đơn xin nghỉ trực đang chờ duyệt cho ngày này.',
+          code: 'DUPLICATE_PENDING_LEAVE',
+        });
+      }
+
+      await connection.execute(
+        `INSERT INTO leave_requests (officerId, dutyScheduleId, leaveDate, reason, status)
+         VALUES (?, ?, ?, ?, 'pending')`,
+        [officerId, dutyScheduleId, leaveDateOnly, reason]
+      );
+
+      const [idRows] = await connection.execute('SELECT LAST_INSERT_ID() as id');
+      const leaveRequestId = idRows[0].id;
+
+      // ========== NOTIFICATIONS ==========
+      await ensureNotificationTargetingSchema(connection);
+
+      // Notify department trưởng/phó phòng
+      const [requestOfficerRows] = await connection.execute(
+        'SELECT department, departmentId, role FROM officers WHERE id = ? LIMIT 1',
+        [officerId]
+      );
+      const requestOfficer = requestOfficerRows[0];
+      const requestDepartment = requestOfficer?.department || '';
+      const requestDepartmentId = requestOfficer?.departmentId || null;
+
+      if (requestDepartment) {
+        const [reviewerRows] = requestDepartmentId
+          ? await connection.execute(
+            `SELECT id
+             FROM officers
+             WHERE departmentId = ?
+               AND role = 'manager'
+               AND position REGEXP 'Trưởng phòng|Phó trưởng phòng|Trưởng khoa|Phó trưởng khoa|Trưởng đội|Phó đội'`,
+            [requestDepartmentId]
+          )
+          : await connection.execute(
+            `SELECT id
+             FROM officers
+             WHERE department = ?
+               AND role = 'manager'
+               AND position REGEXP 'Trưởng phòng|Phó trưởng phòng|Trưởng khoa|Phó trưởng khoa|Trưởng đội|Phó đội'`,
+            [requestDepartment]
+          );
+
+        for (const reviewer of reviewerRows) {
+          const reviewerUserId = await resolveUserIdByOfficerId(connection, reviewer.id);
+          await createUserNotification(connection, {
+            title: 'Có đơn xin nghỉ để duyệt',
+            content: `Cán bộ ${officerId} vừa gửi đơn xin nghỉ trực ngày ${leaveDateOnly}.`,
+            type: 'info',
+            module: 'leave_request',
+            entityType: 'leave_request',
+            entityId: String(leaveRequestId),
+            targetUserId: reviewerUserId,
+          });
+        }
+      }
+
+      await logActivity({
+        actorUserId: req.user?.id,
+        actorUsername: req.user?.username,
+        actorRole: req.user?.role,
+        module: 'leave_request',
+        action: 'create',
+        entityType: 'leave_request',
+        entityId: String(leaveRequestId),
+        summary: `Gửi đơn xin nghỉ #${leaveRequestId}`,
+      });
+
+      res.status(201).json({
+        success: true,
+        message: 'Leave request submitted successfully',
+      });
+    } finally {
+      connection.release();
+    }
+  } catch (err) {
+    next(err);
+  }
+};
+
+export const updateLeaveRequestStatus = async (req, res, next) => {
+  try {
+    const { id } = req.params;
+    const { status, adminFeedback = '' } = req.body;
+
+    if (!status || !Object.values(LEAVE_REQUEST_STATUS).includes(status)) {
+      return res.status(400).json({
+        success: false,
+        error: `Invalid status. Must be one of: ${Object.values(LEAVE_REQUEST_STATUS).join(', ')}`,
+        code: 'INVALID_STATUS',
+      });
+    }
+
+    const connection = await pool.getConnection();
+
+    try {
+      const requesterOfficer = await resolveRequesterOfficer(connection, req.user || {});
+      const hasDepartmentId = await hasOfficersDepartmentIdColumn(connection);
+
+      const [rows] = await connection.execute(
+        'SELECT id, officerId, dutyScheduleId, leaveDate FROM leave_requests WHERE id = ? LIMIT 1',
+        [id]
+      );
+
+      if (!rows.length) {
+        return res.status(404).json({
+          success: false,
+          error: 'Leave request not found',
+          code: 'LEAVE_REQUEST_NOT_FOUND',
+        });
+      }
+
+      const leaveRequest = rows[0];
+
+      const effectiveRole = req.user?.effectiveRole || req.user?.role;
+      const hasManagerDelegation = Boolean(req.user?.isDelegatedManager);
+
+      // Only manager from "Phòng hành chính tổng hợp" can approve leave requests
+      if (
+        effectiveRole !== 'manager'
+        || !requesterOfficer
+        || (!canApproveLeaveRequest(requesterOfficer) && !(hasManagerDelegation && String(requesterOfficer.department || '').trim() === ADMIN_DEPARTMENT))
+      ) {
+        return res.status(403).json({
+          success: false,
+          error: 'Chỉ Trưởng/Phó phòng Hành chính tổng hợp mới được phê duyệt đơn xin nghỉ.',
+          code: 'FORBIDDEN',
+        });
+      }
+
+      const [targetOfficerRows] = await connection.execute(
+        hasDepartmentId
+          ? 'SELECT department, departmentId FROM officers WHERE id = ? LIMIT 1'
+          : 'SELECT department, NULL AS departmentId FROM officers WHERE id = ? LIMIT 1',
+        [leaveRequest.officerId]
+      );
+
+      // Admin Dept manager can approve for any officer, no department restriction
+      if (!targetOfficerRows[0]) {
+        return res.status(404).json({
+          success: false,
+          error: 'Officer not found',
+          code: 'OFFICER_NOT_FOUND',
+        });
+      }
+
+      // UPDATE: Keep the record, just update status (don't delete)
+      await connection.execute(
+        `UPDATE leave_requests
+         SET status = ?, adminFeedback = ?, reviewedByOfficerId = ?, reviewedAt = NOW()
+         WHERE id = ?`,
+        [status, adminFeedback || null, requesterOfficer?.id || null, id]
+      );
+
+      if (status === LEAVE_REQUEST_STATUS.APPROVED) {
+        const leaveDate = toDateOnly(leaveRequest.leaveDate);
+
+        const [dutyRows] = await connection.execute(
+          `SELECT id, dutyType, date, location, officerId, dutyRole, slotNo
+           FROM duty_schedules
+           WHERE id = ?
+           LIMIT 1`,
+          [leaveRequest.dutyScheduleId]
+        );
+
+        if (dutyRows.length) {
+          const duty = dutyRows[0];
+          const dutyLocation = duty.location;
+
+          if (duty.dutyType === 'officer_daily') {
+            const [replacementRows] = await connection.execute(
+              `SELECT officerId
+               FROM duty_schedules
+               WHERE dutyType = 'officer_daily'
+                 AND location = ?
+                 AND dutyRole = ?
+                 AND slotNo = ?
+                 AND id <> ?
+               ORDER BY date DESC
+               LIMIT 1`,
+              [dutyLocation, duty.dutyRole, duty.slotNo, duty.id]
+            );
+
+            const replacementOfficerId = replacementRows[0]?.officerId || null;
+
+            await connection.execute(
+              `UPDATE duty_schedules
+               SET officerId = ?, notes = CONCAT_WS(' | ', NULLIF(notes, ''), ?)
+               WHERE id = ?`,
+              [
+                replacementOfficerId || duty.officerId,
+                `Đã xử lý đơn xin nghỉ #${id}`,
+                duty.id,
+              ]
+            );
+          }
+        }
+
+        // Remove approved-leave officer from work assignments on leave date.
+        await connection.execute(
+          `UPDATE work_schedules
+           SET responsibleOfficerId = NULL
+           WHERE date = ?
+             AND responsibleOfficerId = ?`,
+          [leaveDate, leaveRequest.officerId]
+        );
+      }
+
+      // ========== NOTIFICATIONS ==========
+      await ensureNotificationTargetingSchema(connection);
+      const submitterUserId = await resolveUserIdByOfficerId(connection, leaveRequest.officerId);
+      await createUserNotification(connection, {
+        title: status === 'approved' ? 'Đơn xin nghỉ đã được duyệt' : 'Đơn xin nghỉ bị từ chối',
+        content:
+          status === 'approved'
+            ? `Đơn xin nghỉ #${id} đã được phê duyệt.`
+            : `Đơn xin nghỉ #${id} bị từ chối.`,
+        type: status === 'approved' ? 'success' : 'warning',
+        module: 'leave_request',
+        entityType: 'leave_request',
+        entityId: String(id),
+        targetUserId: submitterUserId,
+      });
+
+      await logActivity({
+        actorUserId: req.user?.id,
+        actorUsername: req.user?.username,
+        actorRole: req.user?.role,
+        module: 'leave_request',
+        action: status === 'approved' ? 'approve' : 'reject',
+        entityType: 'leave_request',
+        entityId: String(id),
+        summary: `${status === 'approved' ? 'Duyệt' : 'Từ chối'} đơn xin nghỉ #${id}`,
+      });
+
+      res.json({ success: true, message: 'Leave request updated successfully' });
+    } finally {
+      connection.release();
+    }
+  } catch (err) {
+    next(err);
+  }
+};
+
+// NOTE: Delete is disabled to preserve leave request history
+// Leave requests should be kept for audit purposes
+export const deleteLeaveRequest = async (req, res, next) => {
+  try {
+    return res.status(405).json({
+      success: false,
+      error: 'Leave requests cannot be deleted. They are preserved for audit purposes.',
+      code: 'METHOD_NOT_ALLOWED',
+    });
+  } catch (err) {
+    next(err);
+  }
+};
